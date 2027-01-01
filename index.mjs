@@ -86,9 +86,15 @@ export const HUNYUAN_MODELS = {
 // 诊断日志走 stderr：宿主进程的诊断通道，请求成败不受影响。
 function log(msg) {
   try {
-    console.error(`[magpie-hunyuan-translate] ${msg}`)
+    const text = String(msg ?? "")
+    // 只有真正的失败走 stderr（宿主会标成 error）；成功/诊断信息走 stdout，避免面板被误报刷屏。
+    if (/^\[fail\]|error|failed/i.test(text)) {
+      console.error(`[magpie-hunyuan-translate] ${text}`)
+    } else {
+      console.log(`[magpie-hunyuan-translate] ${text}`)
+    }
   } catch {
-    // stderr 断裂不影响请求链路
+    // 日志通道异常不影响请求链路
   }
 }
 
@@ -104,6 +110,111 @@ function usageFor(messages, answer) {
   }
 }
 
+
+// 翻译车道单次上游上限 5000 字符（中英同限）。超长文本在插件内按句切片、
+// 并发翻译后拼接，调用方感知不到 5000 限制。
+const MAX_CHUNK_CHARS = 4500
+
+function splitLongText(text, limit = MAX_CHUNK_CHARS) {
+  if (text.length <= limit) return [text]
+  const pieces = []
+  let buf = ""
+  const units = String(text).match(/[^。！？!?；;.\n]+[。！？!?；;.\n]*|[。！？!?；;.\n]+/g) || [text]
+  for (const unit of units) {
+    if (!unit) continue
+    if (unit.length > limit) {
+      if (buf) { pieces.push(buf); buf = "" }
+      for (let i = 0; i < unit.length; i += limit) pieces.push(unit.slice(i, i + limit))
+      continue
+    }
+    if (buf && buf.length + unit.length > limit) { pieces.push(buf); buf = "" }
+    buf += unit
+  }
+  if (buf) pieces.push(buf)
+  return pieces
+}
+
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length)
+  let next = 0
+  async function worker() {
+    while (next < items.length) {
+      const i = next++
+      out[i] = await fn(items[i], i)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => worker()))
+  return out
+}
+
+// EplayerX 字幕翻译：system 要求返回 {"translations":[{"id","src","text"}]}。
+// 纯 MT 会把用户 JSON 原样翻回来，chat 可能只回裸数组，这里统一归一化。
+function tryParseJsonLoose(s) {
+  let t = String(s ?? "").trim()
+  t = t.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim()
+  try { return JSON.parse(t) } catch {}
+  for (const [a, b] of [["{", "}"], ["[", "]"]]) {
+    const i = t.indexOf(a), j = t.lastIndexOf(b)
+    if (i >= 0 && j > i) { try { return JSON.parse(t.slice(i, j + 1)) } catch {} }
+  }
+  return null
+}
+
+function subtitleRequest(messages) {
+  if (!Array.isArray(messages)) return null
+  const userMsg = [...messages].reverse().find((m) => m && m.role === "user")
+  if (!userMsg) return null
+  const raw = contentOf(userMsg)
+  if (typeof raw !== "string") return null
+  const o = tryParseJsonLoose(raw)
+  if (!o || typeof o !== "object" || !Array.isArray(o.subtitles) || !Array.isArray(o.ids)) return null
+  if (!o.subtitles.length || o.subtitles.length !== o.ids.length) return null
+  return o
+}
+
+function normalizeSubtitleAnswer(answer, messages) {
+  const req = subtitleRequest(messages)
+  if (!req) return null
+  const ids = req.ids, subs = req.subtitles
+  const parsed = tryParseJsonLoose(answer)
+  let texts = null
+  const pickFromArr = (arr) => ids.map((id, i) => {
+    let it = arr.find((x) => x && typeof x === "object" && String(x.id) === String(id))
+    if (!it && arr[i] && typeof arr[i] === "object") it = arr[i]
+    if (typeof it === "string") return it
+    return it ? (it.text ?? it.translation ?? it.translated ?? it.content ?? "") : ""
+  })
+  if (parsed) {
+    if (Array.isArray(parsed)) texts = pickFromArr(parsed)
+    else if (typeof parsed === "object") {
+      let arr = null
+      if (Array.isArray(parsed.translations)) arr = parsed.translations
+      else if (parsed.translations && typeof parsed.translations === "object") arr = Object.values(parsed.translations)
+      if (arr) texts = pickFromArr(arr)
+      else if (Array.isArray(parsed.subtitles)) {
+        texts = ids.map((_, i) => {
+          const v = parsed.subtitles[i]
+          return typeof v === "string" ? v : (v && typeof v === "object" ? (v.text ?? v.translation ?? "") : "")
+        })
+      } else {
+        const vals = Object.values(parsed).filter((v) => v && typeof v === "object")
+        if (vals.length) texts = pickFromArr(vals)
+        else if (typeof parsed.text === "string" || typeof parsed.translated === "string") {
+          texts = ids.map((_, i) => i === 0 ? (parsed.text ?? parsed.translated) : "")
+        }
+      }
+    }
+  }
+  if ((!Array.isArray(texts) || texts.some((t) => typeof t !== "string" || !t.trim())) && ids.length === 1 && typeof answer === "string" && !parsed) {
+    texts = [answer.trim()]
+  }
+  if (!Array.isArray(texts) || texts.some((t) => typeof t !== "string" || !t.trim())) return null
+  const translations = ids.map((id, i) => {
+    const src = String(subs[i] ?? "").trim().split(/\s+/)[0] || ""
+    return { id, src, text: String(texts[i]).trim() }
+  })
+  return JSON.stringify({ translations })
+}
 
 // 接管 magpie 发往供应商的请求：只处理 chat/completions 与 GET /models，
 // 其余 URL（不应存在）透传给真 fetch 兜底。
@@ -142,7 +253,8 @@ function makeFetch() {
       const payload = buildChatPayload(messages)
       if (!payload || !payload.userPrompt.trim()) return errorResponse(400, "no user message in request")
       try {
-        const answer = await chatComplete(payload.userPrompt, payload.history)
+        const rawAnswer = await chatComplete(payload.userPrompt, payload.history)
+        const answer = normalizeSubtitleAnswer(rawAnswer, messages) ?? rawAnswer
         log(`[ok] chat ${payload.userPrompt.length}B (history=${payload.history.length}) -> ${answer.length}B`)
         const usage = usageFor(messages, answer)
         if (body?.stream) return sseResponse(answer, model, usage)
@@ -163,12 +275,23 @@ function makeFetch() {
     const useLLM = model === UPSTREAM_MODEL_LLM
 
     try {
-      const { translated, detected } = await (useLLM ? translateLLM : translate)(text, target)
-      if (detected) log(`[ok] ${useLLM ? "llm" : "mt"} ${detected}->${target} ${text.length}B -> ${translated.length}B`)
+      const chunks = splitLongText(text)
+      let translated, detected
+      if (chunks.length === 1) {
+        const r = await (useLLM ? translateLLM : translate)(text, target)
+        translated = r.translated; detected = r.detected
+      } else {
+        const parts = await mapLimit(chunks, 4, (chunk) => (useLLM ? translateLLM : translate)(chunk, target))
+        translated = parts.map((r) => r.translated ?? "").join("")
+        detected = parts.find((r) => r.detected)?.detected ?? parts[0]?.detected
+        log(`[chunk] ${chunks.length} 片 ${text.length}B -> ${translated.length}B`)
+      }
+      const outText = normalizeSubtitleAnswer(translated, messages) ?? translated
+      if (detected) log(`[ok] ${useLLM ? "llm" : "mt"} ${detected}->${target} ${text.length}B -> ${outText.length}B`)
       // usage：本地混元 tokenizer 估算（prompt=全部输入消息拼接，completion=译文）
-      const usage = usageFor(messages, translated)
-      if (body?.stream) return sseResponse(translated, model, usage)
-      return jsonResponse(chatCompletion(translated, model, usage))
+      const usage = usageFor(messages, outText)
+      if (body?.stream) return sseResponse(outText, model, usage)
+      return jsonResponse(chatCompletion(outText, model, usage))
     } catch (err) {
       const status = err instanceof UpstreamError ? err.status : 502
       log(`[fail] ${status}: ${String(err?.message ?? err).slice(0, 200)}`)
