@@ -1,6 +1,6 @@
 {
   "name": "magpie-hunyuan-translate",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "把腾讯混元线上翻译与聊天（translate.hunyuan.tencent.com 免费匿名接口，腾讯Hy翻译 / Hy Translate 插件同款后端）接入 magpie 供应商：MT + LLM 双翻译引擎与免费通用聊天模型，无需凭据，匿名身份自动注册与自动续期。Hunyuan Translate (Hy Translate) provider plugin for magpie",
   "type": "module",
   "main": "./index.mjs",
@@ -32,9 +32,9 @@
   "author": "aqiu817",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/aqiu817/magpie-hunyuan-translate.git"
+    "url": "git+https://github.com/W925666/magpie-hunyuan-translate.git"
   },
-  "homepage": "https://github.com/aqiu817/magpie-hunyuan-translate#readme",
+  "homepage": "https://github.com/W925666/magpie-hunyuan-translate#readme",
   "bugs": "https://github.com/aqiu817/magpie-hunyuan-translate/issues",
   "magpie": {
     "name": "Hunyuan Translate",
